@@ -48,7 +48,8 @@ Shuffle
 | Tool | Description |
 |------|-------------|
 | `player_play` | Play a file or URL, auto-starts mpv |
-| `player_pause` | Toggle pause / resume |
+| `player_pause` | Pause without toggling |
+| `player_resume` | Resume without toggling |
 | `player_stop` | Stop playback |
 | `player_next` | Next track |
 | `player_prev` | Previous track |

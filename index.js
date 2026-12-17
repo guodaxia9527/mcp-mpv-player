@@ -183,44 +183,58 @@ if (process.stdin.isTTY) {
 }
 
 // ── IPC helpers ───────────────────────────────────────────────────────────────
-function ipcCommand(cmd) {
+function ipcCommand(cmd, { waitForFile = false } = {}) {
   return new Promise((resolve, reject) => {
     const client = net.createConnection(PIPE_PATH);
-    let buffer = "";
+    client.setEncoding("utf8");
+    let buffer = "", reply, started = false, loaded = false, settled = false;
+    let entryId;
     const timer = setTimeout(() => {
+      finish(new Error(waitForFile
+        ? "mpv did not confirm the requested file finished loading."
+        : "IPC timeout"));
+    }, waitForFile ? 10000 : 3000);
+    function finish(err, data) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
       client.destroy();
-      reject(new Error("IPC timeout"));
-    }, 3000);
-
+      if (err) reject(err);
+      else resolve(data);
+    }
     client.on("connect", () => client.write(JSON.stringify(cmd) + "\n"));
     client.on("data", (chunk) => {
-      buffer += chunk.toString();
+      buffer += chunk;
       const lines = buffer.split("\n");
       buffer = lines.pop();
       for (const line of lines) {
-        if (!line.trim()) continue;
-        try {
-          const msg = JSON.parse(line);
-          if (msg.request_id !== undefined || msg.error !== undefined) {
-            clearTimeout(timer);
-            client.destroy();
-            if (msg.error && msg.error !== "success") {
-              reject(new Error(msg.error));
-            } else {
-              resolve(msg.data);
-            }
-            return;
-          }
-        } catch (_) {}
+        let msg;
+        try { msg = JSON.parse(line); } catch { continue; }
+        if (!msg) continue;
+        if (msg.request_id === cmd.request_id) {
+          if (msg.error !== "success") return finish(new Error(msg.error || "Invalid mpv reply"));
+          reply = msg;
+        } else if (waitForFile && msg.event === "start-file") {
+          started = true;
+          loaded = false;
+          entryId = msg.playlist_entry_id;
+        } else if (waitForFile && started && msg.event === "file-loaded") {
+          loaded = true;
+        } else if (waitForFile && started && msg.event === "end-file"
+          && msg.reason === "error" && (entryId == null || msg.playlist_entry_id === entryId)) {
+          return finish(new Error("mpv could not open the media: " + (msg.file_error || "load failed")));
+        }
+        if (reply && (!waitForFile || loaded)) return finish(null, reply.data);
       }
     });
-    client.on("error", (err) => { clearTimeout(timer); reject(err); });
+    client.on("error", (err) => finish(err));
+    client.on("close", () => finish(new Error("mpv IPC closed before confirming the request.")));
   });
 }
 
 let reqId = 1;
-async function mpv(command, args = []) {
-  return ipcCommand({ command: [command, ...args], request_id: reqId++ });
+async function mpv(command, args = [], options) {
+  return ipcCommand({ command: [command, ...args], request_id: reqId++ }, options);
 }
 
 async function getProperty(prop) {
@@ -235,8 +249,9 @@ async function setProperty(prop, value) {
 function isMpvRunning() {
   return new Promise((resolve) => {
     const client = net.createConnection(PIPE_PATH);
-    client.on("connect", () => { client.destroy(); resolve(true); });
-    client.on("error", () => resolve(false));
+    const timer = setTimeout(() => { client.destroy(); resolve(false); }, 500);
+    client.on("connect", () => { clearTimeout(timer); client.destroy(); resolve(true); });
+    client.on("error", () => { clearTimeout(timer); resolve(false); });
   });
 }
 
@@ -257,11 +272,14 @@ async function ensureMpv(filePath = null) {
     stdio: "ignore",
     windowsHide: false,
   });
+  let startupError;
+  proc.once("error", (error) => { startupError = error; });
   proc.unref();
 
   // Wait for pipe to be ready
   for (let i = 0; i < 20; i++) {
     await new Promise((r) => setTimeout(r, 250));
+    if (startupError) throw new Error("Could not start mpv: " + startupError.message);
     if (await isMpvRunning()) return { started: true };
   }
   throw new Error(
@@ -332,7 +350,7 @@ const TOOLS = [
         },
         append: {
           type: "boolean",
-          description: "Append to current playlist instead of replacing it",
+          description: "Queue this file without interrupting or resuming current playback.",
           default: false,
         },
       },
@@ -341,7 +359,12 @@ const TOOLS = [
   },
   {
     name: "player_pause",
-    description: "Toggle pause / resume playback.",
+    description: "Pause playback. Repeating this leaves playback paused.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "player_resume",
+    description: "Resume playback. Repeating this leaves playback playing.",
     inputSchema: { type: "object", properties: {} },
   },
   {
@@ -461,12 +484,12 @@ const TOOLS = [
   },
   {
     name: "playlist_remove",
-    description: "Remove a file from a saved playlist by index (0-based).",
+    description: "Remove one file from a saved playlist by index (0-based), without changing the live queue.",
     inputSchema: {
       type: "object",
       properties: {
         name: { type: "string", description: "Playlist name" },
-        index: { type: "number", description: "0-based index to remove" },
+        index: { type: "integer", minimum: 0, description: "0-based index to remove" },
       },
       required: ["name", "index"],
     },
@@ -503,35 +526,39 @@ async function handleTool(name, args) {
     switch (name) {
       // ── Playback controls ──────────────────────────────────────────────────
       case "player_play": {
+        if (typeof args.path !== "string" || !args.path.trim())
+          return fail("A media file path or URL is required.");
         await ensureMpv();
-        const flag = args.append ? "append-play" : "replace";
-        await mpv("loadfile", [args.path, flag]);
-
-        // If it's a video file, bring mpv window to foreground
-        const VIDEO_EXTS = new Set([
-          "mp4","mkv","avi","mov","wmv","flv","webm","m4v",
-          "mpg","mpeg","ts","rmvb","3gp","ogv","hevc"
-        ]);
-        const ext = args.path.split(".").pop().toLowerCase().split("?")[0];
-        if (VIDEO_EXTS.has(ext)) {
-          // Wait for mpv to open the video window, then restore + focus
-          await new Promise((r) => setTimeout(r, 800));
-          await mpv("focus").catch(() => null);
-          spawn("powershell", ["-NoProfile", "-NonInteractive", "-Command",
-            "(New-Object -ComObject Shell.Application).Windows() | ForEach-Object { if ($_.FullName -like '*mpv*') { $_.Visible = $true } };" +
-            "$wshell = New-Object -ComObject wscript.shell;" +
-            "$wshell.AppActivate('mpv')"
-          ], { detached: true, stdio: "ignore" }).unref();
+        if (args.append) {
+          await mpv("loadfile", [args.path, "append"]);
+          return ok("Queued: " + args.path);
         }
-
+        await mpv("loadfile", [args.path, "replace"], { waitForFile: true });
+        const actual = await getProperty("path");
+        const fileMatch = process.platform === "win32" && path.isAbsolute(args.path)
+          && typeof actual === "string"
+          && path.resolve(actual).toLowerCase() === path.resolve(args.path).toLowerCase();
+        if (actual !== args.path && !fileMatch)
+          return fail("mpv loaded another file; playback was not confirmed.");
         await setProperty("pause", false);
-        return ok(`Playing: ${args.path}`);
+        if (await getProperty("pause") !== false)
+          return fail("The file loaded, but mpv did not confirm playback resumed.");
+        for (let i = 0; i < 10; i++) {
+          if (await getProperty("core-idle") === false)
+            return ok("Playing: " + args.path);
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        return info("File loaded; mpv has not confirmed playback started: " + args.path);
       }
 
-      case "player_pause": {
-        await ensureMpv();
-        await mpv("cycle", ["pause"]);
-        const paused = await getProperty("pause");
+      case "player_pause":
+      case "player_resume": {
+        if (!await isMpvRunning()) return fail("mpv is not running.");
+        if (await getProperty("idle-active")) return fail("No media is loaded.");
+        const paused = name === "player_pause";
+        await setProperty("pause", paused);
+        if (await getProperty("pause") !== paused)
+          return fail("mpv did not confirm the requested playback state.");
         return ok(paused ? "Paused" : "Resumed");
       }
 
@@ -653,35 +680,12 @@ async function handleTool(name, args) {
 
       case "playlist_remove": {
         const files = readPlaylist(args.name);
-        if (args.index < 0 || args.index >= files.length)
+        if (!Number.isInteger(args.index) || args.index < 0 || args.index >= files.length)
           return fail(`Index ${args.index} out of range (0–${files.length - 1})`);
         const removed = files.splice(args.index, 1);
         writePlaylist(args.name, files);
 
-        // Also remove from live mpv queue if running
-        if (await isMpvRunning()) {
-          const currentPos = await getProperty("playlist-pos").catch(() => null);
-          const plCount = await getProperty("playlist-count").catch(() => 0);
-          // Find matching entry in mpv's live playlist
-          let liveIndex = null;
-          for (let i = 0; i < plCount; i++) {
-            const entry = await getProperty(`playlist/${i}/filename`).catch(() => null);
-            if (entry && (entry === removed[0] || entry.replace(/\\/g, "/") === removed[0].replace(/\\/g, "/"))) {
-              liveIndex = i;
-              break;
-            }
-          }
-          if (liveIndex !== null) {
-            await mpv("playlist-remove", [liveIndex]);
-            // If we removed the currently playing track, mpv auto-advances;
-            // make sure it's playing (not paused)
-            if (liveIndex === currentPos) {
-              await setProperty("pause", false);
-            }
-          }
-        }
-
-        return ok(`Removed "${removed[0]}" from "${args.name}" (live queue updated)`);
+        return ok("Removed from saved playlist: " + removed[0] + ". Live queue unchanged.");
       }
 
       case "playlist_list": {
@@ -723,9 +727,12 @@ const server = new Server(
 
 server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));
 
-server.setRequestHandler(CallToolRequestSchema, async (request) => {
+let toolQueue = Promise.resolve();
+server.setRequestHandler(CallToolRequestSchema, (request) => {
   const { name, arguments: args } = request.params;
-  return handleTool(name, args || {});
+  const job = toolQueue.then(() => handleTool(name, args || {}));
+  toolQueue = job.catch(() => {});
+  return job;
 });
 
 const transport = new StdioServerTransport();
